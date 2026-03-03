@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Interactive Depot VRP Planner</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+<style>
+body { font-family: Arial; margin:20px; }
+#map { height: 550px; margin-top:20px; }
+.vehicle-title {
+    cursor:pointer;
+    padding:6px;
+    border-radius:5px;
+}
+.vehicle-title:hover {
+    background:#f2f2f2;
+}
+button { margin-top:10px; }
+</style>
+</head>
+<body>
+
+<h2>Interactive Depot Dispatch Planner</h2>
+
+<label>Upload Invoice Excel:</label>
+<input type="file" id="invoiceFile"><br><br>
+
+<label>Upload Vehicle Excel:</label>
+<input type="file" id="vehicleFile"><br><br>
+
+<button onclick="generatePlan()">Generate Plan</button>
+<button onclick="showAllRoutes()">Show All Routes</button>
+
+<div id="output"></div>
+<div id="map"></div>
+
+<script>
+
+const depot = { lat: 22.8241, lon: 72.6089 };
+let vehicleLayers = {}; // store layers vehicle-wise
+
+var map = L.map('map').setView([depot.lat, depot.lon], 9);
+
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19
+}).addTo(map);
+
+L.marker([depot.lat, depot.lon]).addTo(map).bindPopup("Depot");
+
+function readExcel(file){
+    return new Promise(resolve=>{
+        const reader = new FileReader();
+        reader.onload = e=>{
+            const data = new Uint8Array(e.target.result);
+            const workbook = XLSX.read(data, {type:'array'});
+            const sheet = workbook.Sheets[workbook.SheetNames[0]];
+            resolve(XLSX.utils.sheet_to_json(sheet));
+        };
+        reader.readAsArrayBuffer(file);
+    });
+}
+
+async function roadRoute(coordinates){
+    const coordString = coordinates
+        .map(c => `${c.lon},${c.lat}`)
+        .join(";");
+
+    const url = `https://router.project-osrm.org/route/v1/driving/${coordString}?overview=full&geometries=geojson`;
+
+    const response = await fetch(url);
+    const data = await response.json();
+
+    return {
+        distance: data.routes[0].distance / 1000,
+        geometry: data.routes[0].geometry.coordinates
+    };
+}
+
+function showOnlyVehicle(vehicleNo){
+    Object.keys(vehicleLayers).forEach(v=>{
+        vehicleLayers[v].forEach(layer=>{
+            if(v === vehicleNo){
+                layer.addTo(map);
+            } else {
+                map.removeLayer(layer);
+            }
+        });
+    });
+}
+
+function showAllRoutes(){
+    Object.keys(vehicleLayers).forEach(v=>{
+        vehicleLayers[v].forEach(layer=>{
+            layer.addTo(map);
+        });
+    });
+}
+
+async function generatePlan(){
+
+    vehicleLayers = {};
+    document.getElementById("output").innerHTML = "";
+
+    const invoiceFile = document.getElementById('invoiceFile').files[0];
+    const vehicleFile = document.getElementById('vehicleFile').files[0];
+
+    if(!invoiceFile || !vehicleFile){
+        alert("Upload both files");
+        return;
+    }
+
+    let invoices = await readExcel(invoiceFile);
+    let vehicles = await readExcel(vehicleFile);
+
+    invoices = invoices.map(i => ({
+        dealer: i.dealer_name,
+        dealer_code: i.dealer_code || "",
+        invoice: i.invoice_no,
+        weight: parseFloat(i.weight),
+        lat: parseFloat(i.latitude),
+        lon: parseFloat(i.longitude)
+    })).filter(i => !isNaN(i.lat) && !isNaN(i.lon));
+
+    vehicles = vehicles.map(v => ({
+        vehicle: v.vehicle_no,
+        capacity: parseFloat(v.capacity)
+    }));
+
+    let unassigned = [...invoices];
+    let outputHTML = "";
+
+    // Remove old layers except depot + tiles
+    map.eachLayer(layer=>{
+        if(layer instanceof L.Polyline || layer instanceof L.CircleMarker){
+            map.removeLayer(layer);
+        }
+    });
+
+    const colors = [
+        "red","blue","green","orange","purple",
+        "brown","black","darkred","cadetblue"
+    ];
+
+    for(let vIndex=0; vIndex<vehicles.length; vIndex++){
+
+        let vehicle = vehicles[vIndex];
+        let vehicleColor = colors[vIndex % colors.length];
+        vehicleLayers[vehicle.vehicle] = [];
+
+        let load = 0;
+        let routeStops = [];
+        let current = depot;
+
+        while(true){
+
+            let feasible = unassigned.filter(i => load + i.weight <= vehicle.capacity);
+            if(feasible.length === 0) break;
+
+            let nearest = feasible.reduce((a,b)=>{
+                let distA = Math.hypot(current.lat - a.lat, current.lon - a.lon);
+                let distB = Math.hypot(current.lat - b.lat, current.lon - b.lon);
+                return distA < distB ? a : b;
+            });
+
+            routeStops.push(nearest);
+            load += nearest.weight;
+            current = { lat: nearest.lat, lon: nearest.lon };
+
+            unassigned = unassigned.filter(i => i !== nearest);
+        }
+
+        if(routeStops.length === 0) continue;
+
+        let coords = [
+            depot,
+            ...routeStops.map(r => ({lat:r.lat, lon:r.lon})),
+            depot
+        ];
+
+        let routeData = await roadRoute(coords);
+
+        let latlngs = routeData.geometry.map(c => [c[1], c[0]]);
+        let polyline = L.polyline(latlngs, {color: vehicleColor, weight: 4}).addTo(map);
+
+        vehicleLayers[vehicle.vehicle].push(polyline);
+
+        routeStops.forEach((r,index)=>{
+            let marker = L.circleMarker([r.lat, r.lon], {
+                radius:6,
+                color: vehicleColor,
+                fillColor: vehicleColor,
+                fillOpacity:1
+            }).addTo(map)
+            .bindPopup(
+                `Stop ${index+1}<br>
+                 Dealer: ${r.dealer}<br>
+                 Invoice: ${r.invoice}`
+            );
+
+            vehicleLayers[vehicle.vehicle].push(marker);
+        });
+
+        outputHTML += `
+            <div>
+                <h3 class="vehicle-title" 
+                    style="color:${vehicleColor}" 
+                    onclick="showOnlyVehicle('${vehicle.vehicle}')">
+                    Vehicle ${vehicle.vehicle}
+                </h3>
+                Total Load: ${load}/${vehicle.capacity}<br>
+                Total KM: ${routeData.distance.toFixed(2)} km<br><br>
+        `;
+
+        routeStops.forEach((r,index)=>{
+            outputHTML += `
+                Stop ${index+1} → 
+                ${r.dealer} | Invoice: ${r.invoice} | Weight: ${r.weight}<br>
+            `;
+        });
+
+        outputHTML += "<hr></div>";
+    }
+
+    document.getElementById("output").innerHTML = outputHTML;
+}
+
+</script>
+
+</body>
+</html>
